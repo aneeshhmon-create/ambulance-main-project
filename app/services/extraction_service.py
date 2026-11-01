@@ -60,11 +60,17 @@ _REQUEST_TIMEOUT_MS = 12000  # API minimum deadline is 10s
 # Fast models only (pro is too slow for a live dispatch flow).
 # Free tier allows only ~20 requests/day *per model*, so lite goes first and the
 # others act as fallbacks (also on 429/503).
-_CANDIDATE_MODELS = [
+_DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-flash-latest",
 ]
+
+# Override with GEMINI_EXTRACT_MODELS="model-a,model-b" (comma-separated, priority order),
+# e.g. to move to other models when a daily quota runs out. Read at start-up.
+_CANDIDATE_MODELS = [
+    m.strip() for m in os.environ.get("GEMINI_EXTRACT_MODELS", "").split(",") if m.strip()
+] or _DEFAULT_MODELS
 
 def _build_prompt(transcript: str) -> str:
     departments_str = ", ".join(f'"{d}"' for d in VALID_DEPARTMENTS)
