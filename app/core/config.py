@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # e.g. "https://dash.example.com". Native mobile apps don't need CORS.
     CORS_ORIGINS: str = ""
 
+    # Shared access key for the traffic-police / control-room web app
+    # (GET /control-room/*). Empty = that endpoint is disabled.
+    CONTROL_ROOM_API_KEY: str = ""
+
     # ── Ambulance dispatch tuning ─────────────────────────────────────────────
     CANDIDATE_RADIUS_KM: float = 15.0
     MAX_AMBULANCES_PER_INCIDENT: int = 5

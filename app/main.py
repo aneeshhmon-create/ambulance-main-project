@@ -80,7 +80,7 @@ app.add_middleware(
 # ── Routers ──────────────────────────────────────────────────────────────────
 from app.routers import hospitals, ambulances, incidents, users
 from app.routers import test_transcribe  # validation-only; not mounted in production
-from app.routers import auth, drivers, tracking
+from app.routers import auth, drivers, tracking, control_room
 
 app.include_router(hospitals.router,     prefix="/hospitals",  tags=["Hospitals"])
 app.include_router(ambulances.router,    prefix="/ambulances", tags=["Ambulances"])
@@ -92,6 +92,7 @@ if settings.APP_ENV != "production":
     app.include_router(test_transcribe.router, prefix="/test", tags=["Test / Validation"])
 app.include_router(auth.router,          prefix="/auth",       tags=["Auth"])
 app.include_router(drivers.router,       prefix="/drivers",    tags=["Drivers"])
+app.include_router(control_room.router,  prefix="/control-room", tags=["Control Room"])
 
 
 # ── Health-check ─────────────────────────────────────────────────────────────

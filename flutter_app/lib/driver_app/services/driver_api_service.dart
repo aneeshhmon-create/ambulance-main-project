@@ -312,6 +312,36 @@ class DriverApiService {
     }
   }
 
+  /// POST /ambulances/{ambulanceId}/incidents/{incidentId}/pickup
+  /// Reports that the patient is on board.
+  static Future<void> pickupPatient({
+    required int ambulanceId,
+    required int incidentId,
+  }) =>
+      _postMissionStep(ambulanceId, incidentId, 'pickup');
+
+  /// POST /ambulances/{ambulanceId}/incidents/{incidentId}/complete
+  /// Ends the mission and makes the ambulance available again.
+  static Future<void> completeIncident({
+    required int ambulanceId,
+    required int incidentId,
+  }) =>
+      _postMissionStep(ambulanceId, incidentId, 'complete');
+
+  static Future<void> _postMissionStep(
+      int ambulanceId, int incidentId, String step) async {
+    final headers = await _authHeaders();
+    final resp = await http
+        .post(
+          Uri.parse(_base('/$ambulanceId/incidents/$incidentId/$step')),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 10));
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw _detail(resp) ?? 'Server error ${resp.statusCode}';
+    }
+  }
+
   /// GET /ambulances/{id}/assignment
   /// Polls the active assignment. Returns [assigned=false] when idle.
   static Future<ActiveAssignment> fetchAssignment(int ambulanceId) async {

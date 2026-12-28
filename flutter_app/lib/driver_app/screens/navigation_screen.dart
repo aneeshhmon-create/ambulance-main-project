@@ -155,6 +155,12 @@ class _NavigationScreenState extends State<NavigationScreen>
   Timer? _pollTimer;
   bool _fatalErrorOccurred = false;
 
+  // ── mission stage ─────────────────────────────────────────────────────────
+  /// Never goes back to false, so a poll answered before the pickup was
+  /// saved cannot undo it on screen.
+  bool _pickedUp = false;
+  bool _submittingStep = false;
+
   // ── driver GPS & animation ────────────────────────────────────────────────
   /// Raw GPS position from the stream (used as animation target).
   LatLng? _rawDriverPos;
@@ -206,6 +212,7 @@ class _NavigationScreenState extends State<NavigationScreen>
 
     if (widget.initialDetail != null) {
       _incident = widget.initialDetail;
+      _pickedUp = widget.initialDetail!.pickedUpAt != null;
       _loading = false;
     }
 
@@ -395,26 +402,39 @@ class _NavigationScreenState extends State<NavigationScreen>
     }
   }
 
+  /// Where the driver is heading: the patient until pickup, then the hospital
+  /// (null while no hospital has accepted yet).
+  LatLng? get _destination => _pickedUp
+      ? _incident?.assignedHospital?.location
+      : _incident?.location;
+
   void _maybeReroute(LatLng pos) {
-    if (_incident == null) return;
+    if (_destination == null) return;
     if (_fetchingToPatient) return;
     final last = _lastRouteFetchPos;
     if (last != null) {
       final movedM = const Distance().as(LengthUnit.Meter, last, pos);
       if (movedM < _kRerouteThresholdM) return;
     }
-    _fetchToPatientRoute(pos);
+    _fetchDriverRoute(pos);
   }
 
-  Future<void> _fetchToPatientRoute(LatLng from) async {
-    if (_incident == null || _fetchingToPatient) return;
+  Future<void> _fetchDriverRoute(LatLng from) async {
+    final destination = _destination;
+    if (destination == null || _fetchingToPatient) return;
     setState(() => _fetchingToPatient = true);
     _lastRouteFetchPos = from;
     final result = await RoutingService.getRoute(
       origin: from,
-      destination: _incident!.location,
+      destination: destination,
     );
     if (!mounted) return;
+    // The patient was picked up while this was loading: route again.
+    if (destination != _destination) {
+      _fetchingToPatient = false;
+      _restartDriverRoute();
+      return;
+    }
     setState(() {
       _toPatientRoute = result;
       _trimmedToPatient = _animPos != null
@@ -422,6 +442,16 @@ class _NavigationScreenState extends State<NavigationScreen>
           : result.points;
       _fetchingToPatient = false;
     });
+  }
+
+  /// Drops the current driver route and fetches one to the new destination.
+  void _restartDriverRoute() {
+    setState(() {
+      _toPatientRoute = null;
+      _trimmedToPatient = null;
+      _lastRouteFetchPos = null;
+    });
+    if (_animPos != null) _fetchDriverRoute(_animPos!);
   }
 
   // ── incident fetch & polling ──────────────────────────────────────────────
@@ -441,11 +471,12 @@ class _NavigationScreenState extends State<NavigationScreen>
       if (!mounted) return;
       setState(() {
         _incident = detail;
+        _pickedUp = _pickedUp || detail.pickedUpAt != null;
         _loading = false;
       });
 
-      // Kick off driver→patient route now that we know the incident location
-      if (_animPos != null) _fetchToPatientRoute(_animPos!);
+      // Kick off the driver's route now that we know where they are heading
+      if (_animPos != null) _fetchDriverRoute(_animPos!);
 
       if (detail.assignedHospital != null) {
         _handleHospitalAssigned(detail.assignedHospital!, autoFit: true);
@@ -501,10 +532,11 @@ class _NavigationScreenState extends State<NavigationScreen>
         ambulanceId: widget.ambulanceId,
         incidentId: widget.incidentId,
       );
-      if (!mounted) return;
+      if (!mounted || !_pollingActive) return;
       final prevHospId = _incident?.assignedHospital?.id;
       setState(() {
         _incident = detail;
+        _pickedUp = _pickedUp || detail.pickedUpAt != null;
         _nonBlockingError = null;
       });
       if (detail.assignedHospital != null &&
@@ -527,6 +559,11 @@ class _NavigationScreenState extends State<NavigationScreen>
     DriverIncidentHospital hospital, {
     required bool autoFit,
   }) async {
+    // With the patient on board the driver's own route goes to the hospital.
+    if (_pickedUp) {
+      _restartDriverRoute();
+      return;
+    }
     if (_fetchingToHospital && _lastHospitalId == hospital.id) return;
     _lastHospitalId = hospital.id;
     setState(() => _fetchingToHospital = true);
@@ -601,11 +638,12 @@ class _NavigationScreenState extends State<NavigationScreen>
 
   void _fitAll() {
     if (_incident == null) return;
-    final pts = <LatLng>[_incident!.location];
+    final pts = <LatLng>[if (!_pickedUp) _incident!.location];
     if (_animPos != null) pts.add(_animPos!);
     if (_incident!.assignedHospital != null) {
       pts.add(_incident!.assignedHospital!.location);
     }
+    if (pts.isEmpty) return;
     try {
       if (pts.length == 1) {
         _mapController.moveAndRotate(pts.first, 15.0, 0);
@@ -680,6 +718,118 @@ class _NavigationScreenState extends State<NavigationScreen>
       );
     }
   }
+
+  // ── picked up / completed ─────────────────────────────────────────────────
+
+  Future<bool> _confirmStep(String title, String message, String action) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Not yet'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(action),
+          ),
+        ],
+      ),
+    );
+    return ok == true && mounted;
+  }
+
+  void _showStepError(Object e) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Could not update the mission: $e'),
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
+    );
+  }
+
+  Future<void> _handlePickup() async {
+    if (_submittingStep || _fatalErrorOccurred) return;
+    if (!await _confirmStep('Patient picked up?',
+        'Confirm the patient is on board.', 'Picked up')) {
+      return;
+    }
+    setState(() => _submittingStep = true);
+    try {
+      await DriverApiService.pickupPatient(
+        ambulanceId: widget.ambulanceId,
+        incidentId: widget.incidentId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pickedUp = true;
+        _submittingStep = false;
+      });
+      _restartDriverRoute();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _submittingStep = false);
+      _showStepError(e);
+    }
+  }
+
+  Future<void> _handleComplete() async {
+    if (_submittingStep || _fatalErrorOccurred) return;
+    if (!await _confirmStep('Complete mission?',
+        'Confirm the patient has been handed over.', 'Completed')) {
+      return;
+    }
+    setState(() => _submittingStep = true);
+    _stopPolling();
+    try {
+      await DriverApiService.completeIncident(
+        ambulanceId: widget.ambulanceId,
+        incidentId: widget.incidentId,
+      );
+      await AuthService.clearActiveIncidentId();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Mission completed.')),
+      );
+      Navigator.of(context).pop();
+    } catch (e) {
+      if (!mounted) return;
+      _startPolling();
+      setState(() => _submittingStep = false);
+      _showStepError(e);
+    }
+  }
+
+  Widget _buildStepButton(ColorScheme cs) => Material(
+        color: cs.surface,
+        elevation: 6,
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+            child: SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: FilledButton.icon(
+                onPressed: _submittingStep
+                    ? null
+                    : (_pickedUp ? _handleComplete : _handlePickup),
+                icon: Icon(_pickedUp
+                    ? Icons.check_circle_rounded
+                    : Icons.person_add_alt_1_rounded),
+                label: Text(
+                  _pickedUp ? 'Completed' : 'Patient picked up',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
 
   // ── build ──────────────────────────────────────────────────────────────────
 
@@ -843,6 +993,8 @@ class _NavigationScreenState extends State<NavigationScreen>
             ],
           ),
         ),
+
+        _buildStepButton(cs),
       ],
     );
   }
@@ -929,6 +1081,7 @@ class _NavigationScreenState extends State<NavigationScreen>
   }
 
   String _toPatientText() {
+    if (_pickedUp) return 'Patient on board · waiting for a hospital';
     if (_toPatientRoute == null) {
       return _animPos == null ? 'Waiting for GPS…' : 'Routing to patient…';
     }
@@ -941,10 +1094,12 @@ class _NavigationScreenState extends State<NavigationScreen>
 
   String _toHospitalText() {
     final h = _incident!.assignedHospital!;
-    if (_toHospitalRoute == null) return 'Hospital: ${h.name}';
-    final km = _toHospitalRoute!.distanceKm.toStringAsFixed(1);
-    final min = _toHospitalRoute!.durationMinutes.ceil();
-    return _toHospitalRoute!.isFallback
+    // Before pickup: the patient → hospital leg. After: driver → hospital.
+    final route = _pickedUp ? _toPatientRoute : _toHospitalRoute;
+    if (route == null) return 'Hospital: ${h.name}';
+    final km = route.distanceKm.toStringAsFixed(1);
+    final min = route.durationMinutes.ceil();
+    return route.isFallback
         ? '${h.name}  ~$km km'
         : '${h.name}  $km km · $min min';
   }
@@ -968,8 +1123,9 @@ class _NavigationScreenState extends State<NavigationScreen>
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          _legendRow(const Color(0xFF1565C0), 'You → Patient'),
-          if (hasHospital) ...[
+          _legendRow(const Color(0xFF1565C0),
+              _pickedUp ? 'You → Hospital' : 'You → Patient'),
+          if (hasHospital && !_pickedUp) ...[
             const SizedBox(height: 4),
             _legendRow(const Color(0xFF00796B), 'Patient → Hospital'),
           ],
@@ -1004,8 +1160,9 @@ class _NavigationScreenState extends State<NavigationScreen>
 
     // ── markers ────────────────────────────────────────────────────────
     final markers = <Marker>[
-      // Patient / incident — red pin
-      Marker(
+      // Patient / incident — red pin, until they are on board
+      if (!_pickedUp)
+        Marker(
         point: inc.location,
         width: 44,
         height: 44,
@@ -1104,7 +1261,8 @@ class _NavigationScreenState extends State<NavigationScreen>
     }
 
     // Leg 2: patient → hospital (teal)
-    if (_toHospitalRoute != null &&
+    if (!_pickedUp &&
+        _toHospitalRoute != null &&
         _toHospitalRoute!.points.length >= 2) {
       final isFb = _toHospitalRoute!.isFallback;
       polylines.add(Polyline(

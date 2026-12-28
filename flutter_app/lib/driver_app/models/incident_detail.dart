@@ -42,6 +42,9 @@ class DriverIncidentDetail {
   final DateTime createdAt;
   final DriverIncidentHospital? assignedHospital;
 
+  /// When the driver reported the patient on board; null until then.
+  final DateTime? pickedUpAt;
+
   const DriverIncidentDetail({
     required this.id,
     required this.status,
@@ -54,6 +57,7 @@ class DriverIncidentDetail {
     required this.location,
     required this.createdAt,
     this.assignedHospital,
+    this.pickedUpAt,
   });
 
   factory DriverIncidentDetail.fromJson(Map<String, dynamic> j) {
@@ -76,6 +80,9 @@ class DriverIncidentDetail {
       createdAt: DateTime.parse(j['created_at'] as String),
       assignedHospital:
           hosp != null ? DriverIncidentHospital.fromJson(hosp) : null,
+      pickedUpAt: j['picked_up_at'] != null
+          ? DateTime.parse(j['picked_up_at'] as String)
+          : null,
     );
   }
 }

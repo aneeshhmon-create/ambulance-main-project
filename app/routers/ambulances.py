@@ -34,6 +34,7 @@ from app.models.ambulance import Ambulance
 from app.models.driver import Driver
 from app.models.hospital import Hospital
 from app.models.incident import Incident
+from app.models.incident_broadcast import IncidentBroadcast
 from app.models.incident_ambulance import IncidentAmbulance
 from app.models.incident_ambulance_cancellation import IncidentAmbulanceCancellation
 from app.schemas.ambulance import (
@@ -738,7 +739,7 @@ def cancel_ambulance_incident(
     db.execute(
         text(
             "UPDATE incidents "
-            "SET assigned_ambulance_id = NULL, "
+            "SET assigned_ambulance_id = NULL, picked_up_at = NULL, "
             "    status = CASE WHEN assigned_hospital_id IS NOT NULL "
             "                  THEN 'hospital_assigned' ELSE 'pending' END "
             "WHERE id = :iid"
@@ -839,6 +840,77 @@ def cancel_ambulance_incident(
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found after commit")
     return _build_incident_out(incident, db)
+
+
+# ── POST /ambulances/{id}/incidents/{incident_id}/pickup | complete ──────────
+
+def _lock_assigned_incident(
+    ambulance_id: int, incident_id: int, driver: Driver, db: Session
+) -> Incident:
+    """Lock the incident, checking this driver's ambulance is the one assigned."""
+    _verify_driver_ambulance_access(ambulance_id, driver, db)
+    incident = (
+        db.query(Incident).filter(Incident.id == incident_id).with_for_update().first()
+    )
+    if not incident:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    if incident.assigned_ambulance_id != ambulance_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Incident {incident_id} is not assigned to ambulance {ambulance_id}.",
+        )
+    return incident
+
+
+@router.post(
+    "/{ambulance_id}/incidents/{incident_id}/pickup",
+    summary="Driver reports the patient is on board",
+)
+def pickup_patient(
+    ambulance_id: int,
+    incident_id: int,
+    driver: Driver = Depends(get_current_driver),
+    db: Session = Depends(get_db),
+):
+    """Idempotent: a repeat keeps the first pickup time."""
+    incident = _lock_assigned_incident(ambulance_id, incident_id, driver, db)
+    if incident.status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Incident {incident_id} is already completed.",
+        )
+    if incident.picked_up_at is None:
+        incident.picked_up_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"incident_id": incident_id, "status": incident.status}
+
+
+@router.post(
+    "/{ambulance_id}/incidents/{incident_id}/complete",
+    summary="Driver ends the mission and becomes available again",
+)
+def complete_mission(
+    ambulance_id: int,
+    incident_id: int,
+    driver: Driver = Depends(get_current_driver),
+    db: Session = Depends(get_db),
+):
+    """Requires the pickup to have been reported. Idempotent."""
+    incident = _lock_assigned_incident(ambulance_id, incident_id, driver, db)
+    if incident.status != "completed":
+        if incident.picked_up_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Mark the patient as picked up before completing.",
+            )
+        incident.status = "completed"
+        incident.completed_at = datetime.now(timezone.utc)
+        db.query(IncidentBroadcast).filter_by(
+            incident_id=incident_id, status="pending"
+        ).update({"status": "expired", "responded_at": incident.completed_at})
+        db.get(Ambulance, ambulance_id).is_available = True
+    db.commit()
+    return {"incident_id": incident_id, "status": "completed"}
 
 
 # ── GET /ambulances/{id}/assignment ───────────────────────────────────────────
@@ -1015,5 +1087,6 @@ def get_driver_incident_detail(
         location=inc_loc,
         created_at=incident.created_at,
         assigned_hospital=assigned_hospital,
+        picked_up_at=incident.picked_up_at,
     )
 

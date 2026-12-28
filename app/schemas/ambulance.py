@@ -173,4 +173,5 @@ class DriverIncidentDetailOut(BaseModel):
     location: LocationSchema
     created_at: datetime
     assigned_hospital: Optional[DriverIncidentHospitalOut] = None
+    picked_up_at: Optional[datetime] = None
 

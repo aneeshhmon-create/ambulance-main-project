@@ -78,6 +78,14 @@ class Incident(Base):
         nullable=False,
     )
 
+    # Mission milestones reported by the driver
+    picked_up_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     # Relationships
     user: Mapped["User"] = relationship(
         "User", back_populates="incidents"
